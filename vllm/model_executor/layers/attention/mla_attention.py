@@ -1772,6 +1772,13 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                     # cannot handle `context_chunk_starts` that are not aligned
                     # to page_size
                     max_context_chunk = round_down(max_context_chunk, self.page_size)
+                elif self.dcp_world_size > 1:
+                    # On non-CUDA platforms (e.g. ROCm), aot_schedule is False
+                    # so page_size alignment is skipped. DCP still requires
+                    # max_context_chunk to be divisible by dcp_world_size.
+                    max_context_chunk = round_down(
+                        max_context_chunk, self.dcp_world_size
+                    )
 
                 assert max_context_chunk > 0
                 num_chunks = cdiv(max_context_len_cpu, max_context_chunk)

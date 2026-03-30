@@ -129,9 +129,14 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
 
         from aiter import dtypes, get_mla_metadata_info_v1
 
-        self._num_attention_heads = vllm_config.model_config.get_num_attention_heads(
+        num_attention_heads = vllm_config.model_config.get_num_attention_heads(
             vllm_config.parallel_config
         )
+        # In DCP mode, Q is all_gathered across DCP ranks in the head dim
+        # before being passed to the kernel, so the actual num_heads the
+        # kernel sees is per_rank_heads * dcp_world_size.
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self._num_attention_heads = num_attention_heads * dcp_size
         q_dtype = self.decode_attn_out_dtype
         kv_cache_dtype_str = getattr(vllm_config.cache_config, "cache_dtype", "auto")
         if kv_cache_dtype_str in ("fp8", "fp8_e4m3", "fp8_e5m2"):
@@ -328,6 +333,8 @@ def _copy_page_indices_kernel(
 
 
 class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
+    can_return_lse_for_decode: bool = True
+
     def __init__(
         self,
         num_heads: int,
@@ -356,6 +363,11 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             kv_sharing_target_layer_name,
             **mla_args,
         )
+        # Validate per-rank num_heads only. In DCP mode, dcp_world_size is
+        # initialized to -1 at this point (set later in forward via
+        # mla_attention.py:571). The actual kernel num_heads will be
+        # per_rank * dcp_world_size after Q all_gather, computed dynamically
+        # in forward_mqa.
         _valid_heads = num_heads in (4, 8) or (
             num_heads % 16 == 0 and 16 <= num_heads <= 128
         )
@@ -365,8 +377,6 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             f"Provided {num_heads} number of heads.\n"
             "Try adjusting tensor_parallel_size value."
         )
-        self._needs_head_repeat = num_heads < 16
-        self._head_repeat_factor = 16 // num_heads if num_heads < 16 else 1
         unsupported_features = [alibi_slopes, sliding_window, logits_soft_cap]
         if any(unsupported_features):
             raise NotImplementedError(
@@ -409,11 +419,16 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
         assert isinstance(q, torch.Tensor)
         B = q.shape[0]
 
-        if self._needs_head_repeat:
-            q = q.repeat_interleave(self._head_repeat_factor, dim=1)
-            kernel_num_heads = 16
-        else:
-            kernel_num_heads = self.num_heads
+        # Dynamically compute head repeat based on actual Q shape.
+        # In DCP mode, Q is all_gathered across DCP ranks before reaching
+        # here, so actual heads = per_rank_heads * dcp_world_size.
+        actual_num_heads = q.shape[1]
+        needs_head_repeat = actual_num_heads < 16
+        if needs_head_repeat:
+            head_repeat_factor = 16 // actual_num_heads
+            q = q.repeat_interleave(head_repeat_factor, dim=1)
+
+        kernel_num_heads = q.shape[1]
 
         o = torch.zeros(
             B,
@@ -425,7 +440,7 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
 
         kv_buffer = kv_c_and_k_pe_cache.unsqueeze(2)
 
-        rocm_aiter_ops.mla_decode_fwd(
+        lse = rocm_aiter_ops.mla_decode_fwd(
             q,
             kv_buffer,
             o,
@@ -443,9 +458,12 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             reduce_indptr=attn_metadata.reduce_indptr,
             reduce_final_map=attn_metadata.reduce_final_map,
             reduce_partial_map=attn_metadata.reduce_partial_map,
+            return_lse=self.need_to_return_lse_for_decode,
         )
 
-        if self._needs_head_repeat:
-            o = o[:, :: self._head_repeat_factor, :]
+        if needs_head_repeat:
+            o = o[:, ::head_repeat_factor, :]
+            if lse is not None:
+                lse = lse[:, ::head_repeat_factor]
 
-        return o, None
+        return o, lse
