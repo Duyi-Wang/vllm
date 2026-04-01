@@ -136,7 +136,12 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # before being passed to the kernel, so the actual num_heads the
         # kernel sees is per_rank_heads * dcp_world_size.
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        self._num_attention_heads = num_attention_heads * dcp_size
+        kernel_num_heads = num_attention_heads * dcp_size
+        # aiter kernel requires num_heads >= 16. If heads < 16, round up to 16
+        # (forward_mqa will repeat_interleave q to match).
+        if kernel_num_heads < 16:
+            kernel_num_heads = 16
+        self._num_attention_heads = kernel_num_heads
         q_dtype = self.decode_attn_out_dtype
         kv_cache_dtype_str = getattr(vllm_config.cache_config, "cache_dtype", "auto")
         if kv_cache_dtype_str in ("fp8", "fp8_e4m3", "fp8_e5m2"):
