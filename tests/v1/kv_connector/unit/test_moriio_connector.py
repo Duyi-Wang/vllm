@@ -195,7 +195,14 @@ class FakeMoRIIOWrapper:
     def _handle_completion_message(self, msg: str):
         pass
 
-    def send_notify(self, req_ids, remote_ip, remote_port, message_type=None):
+    def send_notify(
+        self,
+        req_ids,
+        remote_ip,
+        remote_port,
+        message_type=None,
+        message_fields=None,
+    ):
         pass
 
     def pop_finished_req_ids(self):
@@ -452,36 +459,23 @@ def test_read_mode_loads_remote_block_ids():
         assert block_id == block.block_id, f"{block_id} != {block.block_id}"
 
 
-@pytest.mark.parametrize(
-    ("transfer_id", "extra_params", "expected_notifications"),
-    [
-        pytest.param(
-            "xfer-7",
-            {"remote_host": "127.0.0.1", "remote_notify_port": 7000},
-            [
-                ("xfer-7", "127.0.0.1", 7000),
-                ("xfer-7", "127.0.0.1", 7001),
-            ],
-            id="address-available",
-        ),
-        pytest.param("xfer-8", {}, [], id="address-unavailable-plain-id"),
-    ],
-)
-def test_write_mode_finished_before_alloc_releases_prefill_blocks(
-    transfer_id, extra_params, expected_notifications
-):
+def test_write_mode_finished_before_alloc_notifies_prefill_without_recv_meta():
     scheduler = _write_consumer_scheduler_for_finished_request(tp_size=2)
     notifications = []
-    scheduler._send_transfer_release = lambda transfer_id, host, port: (
-        notifications.append((transfer_id, host, port))
+    scheduler._send_transfer_release = (
+        lambda transfer_id, host, port: notifications.append(
+            (transfer_id, host, port)
+        )
     )
     request = create_request(request_id=7, do_remote_prefill=True)
     request.request_id = "plain-decode-id"
-    request.kv_transfer_params = {
-        "do_remote_prefill": True,
-        "do_remote_decode": False,
-        "transfer_id": transfer_id,
-    } | extra_params
+    request.kv_transfer_params.update(
+        {
+            "transfer_id": "xfer-7",
+            "remote_host": "127.0.0.1",
+            "remote_notify_port": 7000,
+        }
+    )
 
     delay_free, new_params = scheduler.request_finished(request, block_ids=[])
 
@@ -489,7 +483,10 @@ def test_write_mode_finished_before_alloc_releases_prefill_blocks(
     assert new_params is None
     assert request.kv_transfer_params["do_remote_prefill"] is False
     assert scheduler._reqs_need_recv == {}
-    assert notifications == expected_notifications
+    assert notifications == [
+        ("xfer-7", "127.0.0.1", 7000),
+        ("xfer-7", "127.0.0.1", 7001),
+    ]
 
 
 def test_send_transfer_release_sends_structured_release_message():
@@ -505,6 +502,26 @@ def test_send_transfer_release_sends_structured_release_message():
         "type": "release",
         "transfer_id": "xfer-7",
     }
+
+
+def test_write_mode_finished_before_alloc_with_plain_id_does_not_parse_as_recv():
+    scheduler = _write_consumer_scheduler_for_finished_request()
+    scheduler._send_transfer_release = MagicMock()
+    request = create_request(request_id=8, do_remote_prefill=True)
+    request.request_id = "plain-decode-id"
+    request.kv_transfer_params = {
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "transfer_id": "xfer-8",
+    }
+
+    delay_free, new_params = scheduler.request_finished(request, block_ids=[])
+
+    assert not delay_free
+    assert new_params is None
+    assert request.kv_transfer_params["do_remote_prefill"] is False
+    assert scheduler._reqs_need_recv == {}
+    scheduler._send_transfer_release.assert_not_called()
 
 
 @pytest.mark.skipif(
