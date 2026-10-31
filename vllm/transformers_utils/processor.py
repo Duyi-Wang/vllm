@@ -20,6 +20,7 @@ from transformers.processing_utils import ProcessorMixin
 from transformers.video_processing_utils import BaseVideoProcessor
 from typing_extensions import TypeVar
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.transformers_utils import processors
 from vllm.transformers_utils.repo_utils import (
@@ -214,6 +215,9 @@ def get_processor(
     **kwargs: Any,
 ) -> _P:
     """Load a processor for the given model name via HuggingFace."""
+    from vllm.tokenizers.deltatok import apply_deltatok_patch
+
+    apply_deltatok_patch()
     if revision is None:
         revision = "main"
     try:
@@ -279,6 +283,12 @@ def get_processor(
 
     # Report the Hub ID rather than the local snapshot it was loaded from
     tokenizer = getattr(processor, "tokenizer", processor)
+    if envs.VLLM_USE_DELTATOK and (
+        hasattr(processor, "tokenizer") or hasattr(tokenizer, "encode")
+    ):
+        from vllm.tokenizers.deltatok import validate_deltatok_tokenizer
+
+        validate_deltatok_tokenizer(tokenizer)
     if hasattr(tokenizer, "name_or_path"):
         tokenizer.name_or_path = requested_name
 

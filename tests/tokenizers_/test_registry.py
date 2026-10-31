@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -19,6 +20,137 @@ from vllm.tokenizers.registry import (
     resolve_tokenizer_args,
     tokenizer_args_from_config,
 )
+
+
+@pytest.fixture
+def deltatok_backend(monkeypatch):
+    deltatok = pytest.importorskip("deltatok")
+    deltatok.unpatch_transformers()
+    monkeypatch.setenv("VLLM_USE_DELTATOK", "1")
+    monkeypatch.setenv("VLLM_USE_FASTOKENS", "0")
+    cached_get_tokenizer.cache_clear()
+    cached_resolve_tokenizer_args.cache_clear()
+    yield deltatok
+    deltatok.unpatch_transformers()
+    cached_get_tokenizer.cache_clear()
+    cached_resolve_tokenizer_args.cache_clear()
+
+
+def test_deltatok_rejects_conflicting_backends(deltatok_backend, monkeypatch):
+    from vllm.tokenizers.deltatok import apply_deltatok_patch
+
+    monkeypatch.setenv("VLLM_USE_FASTOKENS", "1")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        apply_deltatok_patch()
+    monkeypatch.setenv("VLLM_USE_FASTOKENS", "0")
+    deltatok_backend.patch_transformers(backend="auto")
+    with pytest.raises(ValueError, match="different backend"):
+        apply_deltatok_patch()
+
+
+def test_deltatok_rejects_switch_back_to_hf(deltatok_backend, monkeypatch):
+    from vllm.tokenizers.deltatok import apply_deltatok_patch
+
+    apply_deltatok_patch()
+    monkeypatch.setenv("VLLM_USE_DELTATOK", "0")
+    with pytest.raises(ValueError, match="fresh process"):
+        get_tokenizer("unused")
+
+
+def test_deltatok_missing_dependency_is_an_error(deltatok_backend, monkeypatch):
+    import sys
+
+    from vllm.tokenizers.deltatok import apply_deltatok_patch
+
+    monkeypatch.setitem(sys.modules, "deltatok", None)
+    with pytest.raises(ImportError, match="required"):
+        apply_deltatok_patch()
+
+
+def test_deltatok_rejects_loader_bypass(deltatok_backend):
+    with (
+        patch.object(registry, "get_config", return_value=None),
+        patch.object(
+            TokenizerRegistry, "load_tokenizer_cls", return_value=TestTokenizer
+        ),
+        pytest.raises(ValueError, match="did not install"),
+    ):
+        get_tokenizer("unused", tokenizer_mode="test")
+
+
+def test_deltatok_rejects_unsupported_pipeline(tmp_path, deltatok_backend):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import TokenizersBackend
+
+    backend = Tokenizer(models.BPE({"a": 0}, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(use_regex=True)
+    TokenizersBackend(tokenizer_object=backend).save_pretrained(tmp_path)
+    with (
+        patch.object(registry, "get_config", return_value=None),
+        pytest.raises(ValueError, match="unsupported"),
+    ):
+        get_tokenizer(tmp_path, local_files_only=True)
+
+
+@pytest.mark.parametrize("skip_special_tokens", [False, True])
+@pytest.mark.parametrize("loader", ["registry", "processor"])
+def test_deltatok_encode_and_streaming_decode_parity(
+    tmp_path, deltatok_backend, monkeypatch, skip_special_tokens, loader
+):
+    """Preserve UTF-8 fragments and ordinary/special added tokens during streaming."""
+    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+    from transformers import TokenizersBackend
+
+    from tests.tokenizers_.test_detokenize import _run_incremental_decode
+    from vllm.v1.engine.detokenizer import uses_fast_detokenizer
+
+    backend = Tokenizer(
+        models.BPE(
+            {c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}, merges=[]
+        )
+    )
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(
+        add_prefix_space=False, use_regex=False
+    )
+    backend.decoder = decoders.ByteLevel()
+    reference = TokenizersBackend(tokenizer_object=backend)
+    reference.add_tokens([AddedToken("<ordinary>", special=False)])
+    reference.add_special_tokens({"eos_token": "<eos>"})
+    reference.save_pretrained(tmp_path)
+    (tmp_path / "config.json").write_text('{"model_type": "gpt2"}')
+    monkeypatch.setenv("DELTATOK_BACKEND", "hf")
+    if loader == "registry":
+        tokenizer = cast(
+            TokenizersBackend, get_tokenizer(tmp_path, local_files_only=True)
+        )
+    else:
+        from vllm.transformers_utils.processor import get_processor
+
+        class LocalProcessor:
+            def __init__(self):
+                self.tokenizer = TokenizersBackend.from_pretrained(tmp_path)
+
+        tokenizer = get_processor(str(tmp_path), processor_cls=LocalProcessor).tokenizer
+    from deltatok._compat import _TokenizerShim
+
+    assert isinstance(tokenizer._tokenizer, _TokenizerShim)
+    text = "hello 世界🙂<ordinary><eos>"
+    ids = reference.encode(text)
+    assert tokenizer.encode(text) == ids
+    assert (
+        tokenizer([text, ""], add_special_tokens=False).input_ids
+        == reference([text, ""], add_special_tokens=False).input_ids
+    )
+    assert not uses_fast_detokenizer(tokenizer)
+    for starting_index in (0, 3):
+        assert _run_incremental_decode(
+            tokenizer, ids, skip_special_tokens, starting_index
+        ) == _run_incremental_decode(
+            reference, ids, skip_special_tokens, starting_index, fast=True
+        )
+    with pytest.raises(NotImplementedError):
+        tokenizer.add_tokens(["<new-token>"])
+    assert tokenizer.encode(text) == ids
 
 
 class TestTokenizer(TokenizerLike):

@@ -8,6 +8,7 @@ import tokenizers.decoders
 from tokenizers import Tokenizer
 from transformers import TokenizersBackend
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
@@ -25,7 +26,8 @@ INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
 
 def uses_fast_detokenizer(tokenizer: TokenizerLike) -> bool:
     """Whether the engine detokenizes with `FastIncrementalDetokenizer`."""
-    return isinstance(tokenizer, TokenizersBackend)
+    # Rust DecodeStream cannot consume DeltaTok's Python backend shim.
+    return isinstance(tokenizer, TokenizersBackend) and not envs.VLLM_USE_DELTATOK
 
 
 class IncrementalDetokenizer:

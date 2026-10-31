@@ -212,6 +212,9 @@ def get_tokenizer(
     **kwargs,
 ) -> _T:
     """Gets a tokenizer for the given model name via HuggingFace or ModelScope."""
+    from .deltatok import apply_deltatok_patch
+
+    apply_deltatok_patch()
     if envs.VLLM_USE_FASTOKENS:
         # Process-global, idempotent patch that swaps the Rust BPE backend
         # of any HF fast tokenizer loaded afterwards. No-op for non-HF modes.
@@ -273,6 +276,10 @@ def get_tokenizer(
         kwargs.setdefault("config", config)
 
     tokenizer = tokenizer_cls_.from_pretrained(tokenizer_name, *args, **kwargs)
+    if envs.VLLM_USE_DELTATOK:
+        from .deltatok import validate_deltatok_tokenizer
+
+        validate_deltatok_tokenizer(tokenizer)
     # Report the Hub ID rather than the local snapshot it was loaded from
     if tokenizer_mode == "hf" and not envs.VLLM_USE_MODELSCOPE:
         cast(HfTokenizer, tokenizer).name_or_path = requested_name

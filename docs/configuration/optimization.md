@@ -312,6 +312,21 @@ Tokenizer-bound workloads — long shared prefixes, bursty short prompts,
 batch detokenization — see the largest wins. If your bottleneck is GPU
 prefill/decode, the tokenizer change is unlikely to be visible end-to-end.
 
+### DeltaTok Backend
+
+Install [DeltaTok](https://github.com/Duyi-Wang/DeltaTok) and set
+`VLLM_USE_DELTATOK=1` before starting vLLM to select its native encoding engine.
+The override preserves tokenizer mode, model-specific chat rendering, revision,
+and remote-code policy. Unsupported pipelines or loaders fail explicitly;
+`DELTATOK_BACKEND` cannot enable fallback. It is mutually exclusive with
+`VLLM_USE_FASTOKENS`, and an existing DeltaTok patch using another backend is
+rejected. Backend selection is process-wide and must not change after loading.
+
+Processor tokenizers use the same strict policy. Streaming uses vLLM's Python
+incremental detokenizer because Rust DecodeStream cannot consume DeltaTok's
+backend shim. CPU tokenizer parity does not establish multimodal inference,
+model scores, or throughput.
+
 ### Parallel Processing
 
 You can run input processing in parallel via [API server scale-out](../serving/data_parallel_deployment.md#internal-load-balancing).
